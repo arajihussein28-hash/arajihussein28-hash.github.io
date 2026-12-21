@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>SnowTrack Ottawa</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="SnowTrack">
+<meta name="theme-color" content="#0E1116">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="stylesheet" href="maplibre-gl.css">
+<style>
+:root{--red:#E5202E;--green:#17B26A;--orange:#FF9F1A;--yellow:#FFD60A;--blue:#1A73E8;
+--bg:#F2F3F5;--card:rgba(255,255,255,.96);--line:rgba(0,0,0,.09);--ink:#111418;--sub:#5F6672;--btn:#fff;--sheet:#fff}
+:root.dark{--bg:#0E1116;--card:rgba(24,28,35,.96);--line:rgba(255,255,255,.11);--ink:#F3F5F8;--sub:#A4ACB9;--btn:#232934;--sheet:#171B22;--blue:#4C8DF6}
+*{box-sizing:border-box;min-width:0;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;height:100%;overflow:hidden;background:var(--bg);color:var(--ink);font:16px/1.4 -apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,sans-serif;overscroll-behavior:none}
+#map{position:fixed;inset:0}
+button{font:inherit;color:inherit;border:1px solid var(--line);background:var(--btn);border-radius:16px;min-height:58px;font-size:18px;font-weight:700;padding:0 12px;box-shadow:0 2px 6px rgba(0,0,0,.15);cursor:pointer;touch-action:manipulation}
+button:active{opacity:.7}button:disabled{opacity:.4}
+button:focus-visible{outline:3px solid var(--blue);outline-offset:2px}
+.go{background:var(--green);color:#fff;border-color:transparent}.warn{background:#F5A524;color:#000;border-color:transparent}
+.stop{background:var(--red);color:#fff;border-color:transparent}.pri{background:var(--blue);color:#fff;border-color:transparent}
+.sm{min-height:50px;font-size:16px;border-radius:14px}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+
+#top{position:fixed;left:10px;right:10px;top:calc(env(safe-area-inset-top) + 6px);display:grid;gap:8px;pointer-events:none;z-index:5}
+#top>*{pointer-events:auto}
+#dash{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:10px 14px;box-shadow:0 3px 10px rgba(0,0,0,.18);-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px)}
+.d1{display:flex;align-items:center;gap:12px}
+#pct{font-size:30px;font-weight:900;font-variant-numeric:tabular-nums;min-width:76px}
+.bar{height:10px;border-radius:5px;background:#FBD5D8;overflow:hidden}:root.dark .bar{background:#3A1518}
+#fill{height:100%;width:0;background:var(--green)}
+#km{font-size:15px;margin-top:5px;font-variant-numeric:tabular-nums}
+#state{font-size:11px;font-weight:800;width:70px;text-align:right;color:var(--sub)}
+.grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));margin-top:8px}
+.grid b{display:block;font-size:16px;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.grid span{font-size:11px;color:var(--sub)}
+#dash.small .grid{display:none}
+.banner{background:var(--card);border:1px solid var(--line);border-left:6px solid var(--blue);border-radius:14px;padding:11px 12px;font-size:15px;font-weight:600}
+
+#right{position:fixed;right:12px;bottom:calc(env(safe-area-inset-bottom) + 150px);display:grid;gap:12px;z-index:5}
+.rb{width:58px;height:58px;border-radius:29px;padding:0;font-size:22px;background:var(--card)}
+.rb.on{background:var(--blue);color:#fff}
+.rb svg{width:26px;height:26px;display:block;margin:auto}
+
+#bottom{position:fixed;left:0;right:0;bottom:0;background:var(--card);border-top:1px solid var(--line);border-radius:22px 22px 0 0;padding:12px 12px calc(env(safe-area-inset-bottom) + 10px);z-index:6;box-shadow:0 -3px 12px rgba(0,0,0,.12)}
+.row{display:flex;gap:10px}.row+.row{margin-top:10px}.f1{flex:1}.f15{flex:1.5}.f2{flex:2}
+
+#scrim{position:fixed;inset:0;background:rgba(0,0,0,.35);z-index:20;display:none}
+#sheet{position:fixed;left:0;right:0;bottom:0;max-height:88%;overflow:auto;background:var(--sheet);border-radius:22px 22px 0 0;padding:6px 18px calc(env(safe-area-inset-bottom) + 30px);z-index:21;display:none;-webkit-overflow-scrolling:touch}
+.open #scrim,.open #sheet{display:block}
+.grab{width:44px;height:5px;border-radius:3px;background:#9995;margin:4px auto 0}
+.sh{display:flex;align-items:center;padding:12px 0}.sh h2{flex:1;margin:0;font-size:22px}
+.x{min-height:44px;width:44px;padding:0;box-shadow:none;border:0;background:none;font-size:24px;color:var(--sub)}
+.li{display:flex;align-items:center;min-height:58px;border-bottom:1px solid var(--line);gap:8px;cursor:pointer}
+.li b{flex:1;font-size:18px}.li span{color:var(--sub);font-size:15px;text-align:right}
+.li.danger b{color:var(--red)}
+.p{color:var(--sub);font-size:15px;line-height:1.45;margin:6px 0}
+h3{font-size:18px;margin:20px 0 8px}
+.chips{display:flex;flex-wrap:wrap;gap:8px}.chips button{min-height:48px;border-radius:24px;padding:0 16px;font-size:16px;box-shadow:none}
+.chips .on{background:var(--blue);color:#fff}
+.step{display:flex;align-items:center;gap:8px;padding:10px 0;border-bottom:1px solid var(--line)}
+.step div{flex:1}.step b{display:block;font-size:17px}.step small{color:var(--sub);font-size:13px}
+.step button{width:54px;padding:0}.step output{min-width:72px;text-align:center;font-weight:800;font-variant-numeric:tabular-nums}
+.box{border:2px solid var(--orange);border-radius:14px;padding:12px;margin-top:14px}
+input[type=search],input[type=text]{width:100%;min-height:54px;border-radius:14px;border:1px solid var(--line);background:var(--btn);color:var(--ink);font-size:18px;padding:0 14px}
+.tog{width:56px;height:34px;flex:none}
+#busy{position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:40;display:none;place-items:center;color:#fff;font-size:18px;font-weight:700;text-align:center;padding:30px}
+#busy.on{display:grid}
+.maplibregl-ctrl-attrib{font-size:10px}
+.maplibregl-ctrl-bottom-left,.maplibregl-ctrl-bottom-right{bottom:calc(env(safe-area-inset-bottom) + 140px)}
+#editbar{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:12px;display:none}
+#editbar.on{display:block}#editbar p{margin:0 0 8px;font-weight:700;font-size:15px}
+#boot{position:fixed;inset:0;display:grid;place-items:center;background:#0E1116;color:#fff;z-index:50;font-weight:700}
+</style>
+</head>
+<body>
+<div id="boot">SnowTrack Ottawa: loading…</div>
+<div id="map" role="application" aria-label="Route map"></div>
+
+<div id="top">
+  <div id="dash" aria-live="polite">
+    <div class="d1">
+      <div id="pct">0%</div>
+      <div style="flex:1"><div class="bar"><div id="fill"></div></div><div id="km">–</div></div>
+      <div id="state">NOT ON SHIFT</div>
+    </div>
+    <div class="grid">
+      <div><b id="tWork">0m</b><span>Time working</span></div>
+      <div><b id="tEta">–</b><span>Est. remaining</span></div>
+      <div><b id="tSpd">–</b><span>Speed</span></div>
+      <div><b id="tAcc">–</b><span>GPS accuracy</span></div>
+    </div>
+  </div>
+  <div id="banners"></div>
+  <div id="editbar"><p id="editmsg"></p><div class="row" id="editbtns"></div></div>
+</div>
+
+<div id="right">
+  <button class="rb" id="bSearch" aria-label="Find a street"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5 21 21"/></svg></button>
+  <button class="rb" id="bSat" aria-label="Satellite or map"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"><path d="M3 6l6-2 6 2 6-2v14l-6 2-6-2-6 2z"/><path d="M9 4v14M15 6v14"/></svg></button>
+  <button class="rb" id="bHead" aria-label="North up or heading up">N</button>
+  <button class="rb on" id="bCentre" aria-label="Centre my location"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg></button>
+</div>
+
+<div id="bottom">
+  <div class="row">
+    <button id="bMain" class="go f2">▶ Start Shift</button>
+    <button id="bFinish" class="f1" disabled>■ Finish</button>
+  </div>
+  <div class="row">
+    <button id="bUndo" class="sm f1" disabled>↶ Undo</button>
+    <button id="bRemain" class="sm f15">Remaining only</button>
+    <button id="bMenu" class="sm f1">☰ Menu</button>
+  </div>
+</div>
+
+<div id="scrim"></div>
+<div id="sheet" role="dialog" aria-modal="true"></div>
+<div id="busy"><div id="busyT"></div></div>
+
+<script src="maplibre-gl.js"></script>
+<script type="module" src="app.js"></script>
+</body>
+</html>
