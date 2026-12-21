@@ -55,6 +55,7 @@ const S = {
 };
 
 let saveT = null;
+const bootAt = Date.now();
 const saveSoon = () => { clearTimeout(saveT); saveT = setTimeout(saveNow, 1000); };
 function saveNow() {
   clearTimeout(saveT);
@@ -232,6 +233,7 @@ function renderBanners() {
   if (S.netStatus === 'loading') b.push(['Downloading OpenStreetMap streets to snap your route…', 'var(--blue)']);
   if (S.netStatus === 'failed' && !S.network) b.push(['Route shown from your paper-map trace. Tap here when you have signal to snap it to real streets.', 'var(--orange)', 'net']);
   if (S.notice) b.push([S.notice, 'var(--blue)', 'clear']);
+  if (!S.lastFix && Date.now() - bootAt > 8000) b.push(['Not getting your location yet. Open this page in Safari (not inside another app), then allow Location for this website: aA → Website Settings → Location → Allow.', 'var(--red)']);
   if (S.shift.status === 'active' && S.lastFix && Date.now() - S.lastFixAt > 30000) b.push(['Waiting for GPS… Keep SnowTrack open with the screen on.', 'var(--red)']);
   if (S.shift.status !== 'idle' && S.nearest && S.nearest.distanceM > 25) b.push([`Nearest unfinished: ${S.nearest.name.replace(' (part)', '')} · ${Math.round(S.nearest.distanceM)} m`, '#B88A00', 'nearest']);
   if (S.shift.status === 'active' && S.matchStatus === 'ambiguous') b.push(['Two route lines are close together here. Keep moving to confirm which one you are on.', 'var(--orange)']);
@@ -756,7 +758,7 @@ async function boot() {
   if (S.shift.status === 'active') keepAwake(true);
   $('boot').remove();
   if (!S.network) downloadStreetData(true);
-  setInterval(() => { if (S.shift.status === 'active') { renderDash(); renderBanners(); } }, 1000);
+  setInterval(() => { if (S.shift.status === 'active') renderDash(); renderBanners(); }, 1000);
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
   renderBanners();
 }
