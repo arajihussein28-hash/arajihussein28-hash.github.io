@@ -567,7 +567,7 @@ async function downloadStreetData(silent) {
   S.prog = C.remapProgress(old, oldP, fresh);
   setRoute(fresh);
   S.netStatus = 'ready';
-  saveNow(); renderRoute(); renderExtras(); renderButtons(); renderBanners();
+  saveNow(); renderRoute(); renderExtras(); renderDash(); renderButtons(); renderBanners();
   if (!silent) notify('Street data updated from OpenStreetMap. Your progress was kept.');
 }
 

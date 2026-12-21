@@ -1,5 +1,5 @@
 // Offline support: the app itself and OpenFreeMap map data are cached on the phone.
-const APP = 'snowtrack-app-v3';
+const APP = 'snowtrack-app-v4';
 const MINE = 'snowtrack-app-'; // only clean up this beat's old caches; other beats share the site
 const TILES = 'snowtrack-tiles-v1';
 const SHELL = ['./', 'index.html', 'app.js', 'core.js', 'guides.js', 'beat.js', 'manifest.webmanifest', 'icon-180.png', 'icon-192.png', 'icon-512.png', 'maplibre-gl.js', 'maplibre-gl.css'];
