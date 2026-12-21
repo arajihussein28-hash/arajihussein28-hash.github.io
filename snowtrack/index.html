@@ -40,6 +40,12 @@ button:focus-visible{outline:3px solid var(--blue);outline-offset:2px}
 .grid b{display:block;font-size:16px;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .grid span{font-size:11px;color:var(--sub)}
 #dash.small .grid{display:none}
+.diag{display:flex;align-items:center;gap:8px;width:100%;min-height:40px;margin-top:8px;padding:0 10px;border-radius:12px;font-size:14px;font-weight:700;box-shadow:none;text-align:left;background:transparent}
+.diag i{width:12px;height:12px;border-radius:6px;background:#999;flex:none}
+.diag span{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.diag.good i{background:var(--green)}.diag.weak i{background:#F5A524}.diag.lost i,.diag.denied i{background:var(--red)}
+.diag.lost,.diag.denied{background:rgba(229,32,46,.14);color:var(--red)}
+.kv{display:grid;grid-template-columns:auto 1fr;gap:6px 14px;font-size:15px;margin:8px 0}.kv b{font-variant-numeric:tabular-nums}
 .banner{background:var(--card);border:1px solid var(--line);border-left:6px solid var(--blue);border-radius:14px;padding:11px 12px;font-size:15px;font-weight:600}
 
 #right{position:fixed;right:12px;bottom:calc(env(safe-area-inset-bottom) + 150px);display:grid;gap:12px;z-index:5}
@@ -95,6 +101,7 @@ input[type=search],input[type=text]{width:100%;min-height:54px;border-radius:14p
       <div><b id="tSpd">–</b><span>Speed</span></div>
       <div><b id="tAcc">–</b><span>GPS accuracy</span></div>
     </div>
+    <button id="diag" class="diag" aria-label="GPS status, tap for details"><i id="dDot"></i><span id="dTxt">GPS starting…</span></button>
   </div>
   <div id="banners"></div>
   <div id="editbar"><p id="editmsg"></p><div class="row" id="editbtns"></div></div>

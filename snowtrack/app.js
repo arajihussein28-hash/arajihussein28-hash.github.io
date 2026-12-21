@@ -51,21 +51,36 @@ const S = {
   shift: newShift(), storm: newStorm(), shifts: [], storms: [], undo: [], track: [],
   lastFix: null, matchStatus: '', nearest: null, notice: null, netStatus: 'none',
   showDone: true, following: true, editMode: false, drawing: false, draft: [], highlight: [],
-  compass: null, wake: null, lastFixAt: 0,
+  compass: null, wake: null, lastFixAt: 0, trackBuf: [], trackChunk: 0, online: navigator.onLine,
 };
 
 let saveT = null;
 const bootAt = Date.now();
-const saveSoon = () => { clearTimeout(saveT); saveT = setTimeout(saveNow, 1000); };
+let lastSavedAt = 0;
+// Throttle, not debounce: at most one save every 2 s, and always within 2 s of a change, even while
+// GPS fixes keep arriving every second. (The old debounce kept being postponed and never saved.)
+const saveSoon = () => { if (!saveT) saveT = setTimeout(saveNow, 2000); };
 function saveNow() {
-  clearTimeout(saveT);
+  clearTimeout(saveT); saveT = null;
   if (S.shift.status === 'active' && S.shift.resumedAt) { // bank worked time so a closed page never loses or inflates it
     const now = Date.now(); S.shift.activeMs += now - S.shift.resumedAt; S.shift.resumedAt = now;
   }
-  idb.set('progress', { routeBuiltAt: S.route.builtAt, bins: C.serializeProgress(S.prog) });
+  idb.set('progress', { routeBuiltAt: S.route.builtAt, bins: C.serializeProgress(S.prog), savedAt: Date.now() });
   idb.set('undo', S.undo.slice(-300));
-  idb.set('track', S.track);
   idb.set('shift', S.shift);
+  // The GPS track is appended in small chunks instead of rewriting the whole (growing) track every time.
+  if (S.trackBuf.length) {
+    idb.set(`trk-${S.shift.id}-${S.trackChunk++}`, S.trackBuf);
+    idb.set('trackChunks', { shiftId: S.shift.id, n: S.trackChunk });
+    S.trackBuf = [];
+  }
+  lastSavedAt = Date.now();
+}
+async function loadTrack(shiftId) {
+  const meta = await idb.get('trackChunks');
+  if (!meta || meta.shiftId !== shiftId) return { pts: [], n: 0 };
+  const parts = await Promise.all(Array.from({ length: meta.n }, (_, i) => idb.get(`trk-${shiftId}-${i}`)));
+  return { pts: parts.flatMap((x) => x ?? []), n: meta.n };
 }
 const saveSettings = () => idb.set('settings', S.settings);
 
@@ -111,19 +126,27 @@ function initMap() {
   });
   map.on('style.load', addLayers);
   map.on('dragstart', () => { S.following = false; renderButtons(); });
+  map.on('zoomstart', (e) => { if (e.originalEvent) userZoomed = true; });
+  map.on('rotatestart', (e) => { if (e.originalEvent && !S.settings.headingUp) { S.following = false; renderButtons(); } });
+  const el = map.getCanvasContainer();
+  el.addEventListener('touchstart', () => { userTouching = true; clearTimeout(touchEndT); }, { passive: true });
+  el.addEventListener('touchend', () => { clearTimeout(touchEndT); touchEndT = setTimeout(() => { userTouching = false; }, 1200); }, { passive: true });
+  applyRotateMode();
   map.on('click', onMapClick);
   map.on('styleimagemissing', () => {});
 }
 
 function arrowImage() {
+  // a pointer sitting just outside the blue dot, centred on the dot so it rotates around it
   const c = document.createElement('canvas'); c.width = c.height = 96;
   const x = c.getContext('2d');
-  x.beginPath(); x.moveTo(48, 6); x.lineTo(78, 70); x.lineTo(48, 56); x.lineTo(18, 70); x.closePath();
-  x.fillStyle = '#1A73E8'; x.fill(); x.lineWidth = 7; x.strokeStyle = '#fff'; x.lineJoin = 'round'; x.stroke();
+  x.beginPath(); x.moveTo(48, 4); x.lineTo(62, 26); x.lineTo(48, 21); x.lineTo(34, 26); x.closePath();
+  x.fillStyle = '#1A73E8'; x.fill(); x.lineWidth = 4; x.strokeStyle = '#fff'; x.lineJoin = 'round'; x.stroke();
   return x.getImageData(0, 0, 96, 96);
 }
 
 function addLayers() {
+  if (map.getLayer('todo-line')) { renderRoute(); renderMe(); renderExtras(); return; }
   const dark = isDark() || S.settings.mapType === 'satellite';
   const casing = dark ? '#000' : '#fff';
   const w = ['interpolate', ['linear'], ['zoom'], 12, 3, 15, 7, 18, 13];
@@ -145,7 +168,7 @@ function addLayers() {
   // live location: accuracy halo, blue dot, direction arrow
   map.addLayer({ id: 'me-acc', type: 'circle', source: 'me', paint: { 'circle-radius': ['interpolate', ['exponential', 2], ['zoom'], 0, 0, 22, ['get', 'acc22']], 'circle-color': '#1A73E8', 'circle-opacity': 0.13, 'circle-stroke-color': '#1A73E8', 'circle-stroke-opacity': 0.3, 'circle-stroke-width': 1 } });
   map.addLayer({ id: 'me-dot', type: 'circle', source: 'me', paint: { 'circle-radius': 9, 'circle-color': '#1A73E8', 'circle-stroke-color': '#fff', 'circle-stroke-width': 3 } });
-  map.addLayer({ id: 'me-arrow', type: 'symbol', source: 'me', filter: ['has', 'heading'], layout: { 'icon-image': 'arrow', 'icon-size': 1, 'icon-rotate': ['get', 'heading'], 'icon-rotation-alignment': 'map', 'icon-allow-overlap': true, 'icon-ignore-placement': true, 'icon-offset': [0, -14] } });
+  map.addLayer({ id: 'me-arrow', type: 'symbol', source: 'me', filter: ['has', 'heading'], layout: { 'icon-image': 'arrow', 'icon-size': 1, 'icon-rotate': ['get', 'heading'], 'icon-rotation-alignment': 'map', 'icon-allow-overlap': true, 'icon-ignore-placement': true } });
   renderRoute(); renderMe(); renderExtras();
 }
 
@@ -173,7 +196,8 @@ function renderExtras() {
 }
 function currentHeading() {
   const f = S.lastFix;
-  if (f && f.speed != null && f.speed > 0.8 && f.heading != null && !isNaN(f.heading) && f.heading >= 0) return f.heading;
+  if (f && f.speed != null && f.speed > 1.2 && f.heading != null && !isNaN(f.heading) && f.heading >= 0) return f.heading;
+  if (S.matcher?.lastDirection != null && gpsAge() < 10000 && f?.speed > 0.3) return S.matcher.lastDirection;
   return S.compass;
 }
 function renderMe() {
@@ -221,7 +245,7 @@ function renderButtons() {
   $('bRemain').textContent = S.showDone ? 'Remaining only' : 'Show all';
   $('bRemain').className = 'sm f15' + (S.showDone ? '' : ' pri');
   const flagged = S.route.segments.filter((s) => s.confidence === 'confirm').length;
-  $('bMenu').textContent = flagged ? `☰ Menu (${flagged})` : '☰ Menu';
+  $('bMenu').textContent = '☰ Menu';
   $('bCentre').classList.toggle('on', S.following);
   $('bHead').textContent = S.settings.headingUp ? '➤' : 'N';
   $('bHead').classList.toggle('on', S.settings.headingUp);
@@ -233,38 +257,115 @@ function renderBanners() {
   if (S.netStatus === 'loading') b.push(['Downloading OpenStreetMap streets to snap your route…', 'var(--blue)']);
   if (S.netStatus === 'failed' && !S.network) b.push(['Route shown from your paper-map trace. Tap here when you have signal to snap it to real streets.', 'var(--orange)', 'net']);
   if (S.notice) b.push([S.notice, 'var(--blue)', 'clear']);
-  if (!S.lastFix && Date.now() - bootAt > 8000) b.push(['Not getting your location yet. Open this page in Safari (not inside another app), then allow Location for this website: aA → Website Settings → Location → Allow.', 'var(--red)']);
-  if (S.shift.status === 'active' && S.lastFix && Date.now() - S.lastFixAt > 30000) b.push(['Waiting for GPS… Keep SnowTrack open with the screen on.', 'var(--red)']);
+  if (GPS.state === 'denied') b.push(['Location is blocked for this website. iPhone: Settings → Privacy & Security → Location Services → Safari Websites → "While Using" + Precise Location. In Safari: aA → Website Settings → Location → Allow. Then tap here.', 'var(--red)', 'gps']);
+  else if (!S.lastFix && Date.now() - bootAt > 8000) b.push(['Not getting your location yet. Open this page in Safari (not inside another app) and allow Location. Tap here to retry.', 'var(--red)', 'gps']);
+  else if (S.shift.status === 'active' && gpsAge() > 20000) b.push([`TRACKING STOPPED: no GPS for ${Math.round(gpsAge() / 1000)} s. Reconnecting automatically… Tap here to restart GPS now. Keep the screen on.`, 'var(--red)', 'gps']);
+  if (!S.online) b.push(['No internet. Tracking and saving still work; the map shows what was already downloaded.', 'var(--orange)']);
+  if (S.shift.status !== 'active' && movingOnRoute()) b.push([S.shift.status === 'paused' ? 'You are moving on your route but tracking is PAUSED. Tap here to resume.' : 'You are moving on your route but no shift is running, so nothing turns green. Tap here to start your shift.', 'var(--orange)', 'start']);
   if (S.shift.status !== 'idle' && S.nearest && S.nearest.distanceM > 25) b.push([`Nearest unfinished: ${S.nearest.name.replace(' (part)', '')} · ${Math.round(S.nearest.distanceM)} m`, '#B88A00', 'nearest']);
   if (S.shift.status === 'active' && S.matchStatus === 'ambiguous') b.push(['Two route lines are close together here. Keep moving to confirm which one you are on.', 'var(--orange)']);
-  $('banners').innerHTML = b.map(([t, c, a]) => `<div class="banner" style="border-left-color:${c}" ${a ? `data-b="${a}"` : ''}>${esc(t)}</div>`).join('');
+  const html = b.map(([t, c, a]) => `<div class="banner" style="border-left-color:${c}" ${a ? `data-b="${a}"` : ''}>${esc(t)}</div>`).join('');
+  if (html !== lastBannerHtml) { $('banners').innerHTML = html; lastBannerHtml = html; }
 }
+let lastBannerHtml = '';
 $('banners').addEventListener('click', (e) => {
   const a = e.target.closest('[data-b]')?.dataset.b;
   if (a === 'clear') { S.notice = null; renderBanners(); }
   if (a === 'net') downloadStreetData();
+  if (a === 'gps') restartGPS('banner');
+  if (a === 'start') $('bMain').click();
   if (a === 'nearest' && S.nearest) { S.following = false; renderButtons(); map.flyTo({ center: S.nearest.point, zoom: 17 }); }
 });
 let noticeT = null;
 const notify = (t) => { S.notice = t; renderBanners(); clearTimeout(noticeT); noticeT = setTimeout(() => { if (S.notice === t) { S.notice = null; renderBanners(); } }, 15000); };
 
 // ---------------------------------------------------------------- GPS
+// iPhone Safari stops (and sometimes never resumes) a position watch after the page is hidden, the
+// screen locks, or a timeout. So: one watch at a time, restarted when the page becomes visible again,
+// on errors, and by a watchdog when updates stop; stale or out-of-order readings are rejected.
+const GPS = { id: null, state: 'starting', startedAt: 0, restarts: 0, received: 0, used: 0, stale: 0, errors: 0, lastErr: '', lastRestartAt: 0, lastReason: '' };
+const gpsAge = () => (S.lastFixAt ? Date.now() - S.lastFixAt : Infinity);
 function startGPS() {
-  if (!('geolocation' in navigator)) { notify('This browser has no GPS access.'); return; }
-  navigator.geolocation.watchPosition(onPos, (err) => {
-    if (err.code === 1) notify('Location is blocked. iPhone: Settings → Privacy & Security → Location Services → Safari Websites → "While Using", and turn on Precise Location. Then reload.');
-  }, { enableHighAccuracy: true, maximumAge: 0, timeout: 30000 });
+  if (!('geolocation' in navigator)) { GPS.state = 'unsupported'; notify('This browser has no GPS access.'); return; }
+  if (GPS.id != null) navigator.geolocation.clearWatch(GPS.id);
+  GPS.startedAt = Date.now();
+  GPS.id = navigator.geolocation.watchPosition(onPos, onGpsError, { enableHighAccuracy: true, maximumAge: 0, timeout: 15000 });
+}
+function restartGPS(reason) {
+  GPS.restarts++; GPS.lastRestartAt = Date.now(); GPS.lastReason = reason;
+  startGPS();
+  renderDiag();
+}
+function onGpsError(err) {
+  GPS.errors++; GPS.lastErr = err.message || String(err.code);
+  if (err.code === 1) { GPS.state = 'denied'; renderBanners(); renderDiag(); return; }
+  // timeout / position unavailable: try again shortly (once), don't let the watch die silently
+  if (Date.now() - GPS.lastRestartAt > 4000) setTimeout(() => restartGPS(err.code === 3 ? 'timeout' : 'unavailable'), 1500);
+}
+function gpsQuality() {
+  if (GPS.state === 'denied') return 'denied';
+  const age = gpsAge();
+  if (age > 15000) return 'lost';
+  if (age > 5000 || (S.lastFix && S.lastFix.accuracy > Math.min(25, S.settings.maxAccuracyM))) return 'weak';
+  return 'good';
+}
+// Watchdog: every 2 s while the page is visible.
+let lastQuality = 'good';
+setInterval(() => {
+  if (!S.booted || document.visibilityState !== 'visible') return;
+  const age = gpsAge();
+  if (age > 12000 && Date.now() - GPS.lastRestartAt > 12000 && Date.now() - GPS.startedAt > 10000) restartGPS('no updates for ' + Math.round(age / 1000) + ' s');
+  const q = gpsQuality();
+  if (S.shift.status === 'active' && q === 'lost' && lastQuality !== 'lost') alarm();
+  lastQuality = q;
+  renderDiag();
+}, 2000);
+
+// Audible warning when tracking stops during a shift (iPhone has no vibration API for websites).
+let audio = null;
+function unlockAudio() { try { audio ??= new (window.AudioContext || window.webkitAudioContext)(); audio.resume?.(); } catch {} }
+function alarm() {
+  try {
+    if (!audio) return;
+    const t0 = audio.currentTime;
+    for (let i = 0; i < 3; i++) {
+      const o = audio.createOscillator(), g = audio.createGain();
+      o.frequency.value = 880; o.connect(g); g.connect(audio.destination);
+      g.gain.setValueAtTime(0.0001, t0 + i * 0.35); g.gain.exponentialRampToValueAtTime(0.4, t0 + i * 0.35 + 0.02); g.gain.exponentialRampToValueAtTime(0.0001, t0 + i * 0.35 + 0.25);
+      o.start(t0 + i * 0.35); o.stop(t0 + i * 0.35 + 0.3);
+    }
+  } catch {}
 }
 
+// Recent raw positions (any shift state) for the "moving on your route but not tracking" hint.
+const recent = [];
+function movingOnRoute() {
+  if (recent.length < 2 || gpsAge() > 10000) return false;
+  const a = recent[0], b = recent[recent.length - 1];
+  if (b.t - a.t < 15000) return false;
+  const moved = C.dist([a.lon, a.lat], [b.lon, b.lat]);
+  const near = S.matcher.distanceToRoute([b.lon, b.lat], 20);
+  return moved > 25 && near != null;
+}
+
+let lastCam = null;
+let userTouching = false, touchEndT = null, userZoomed = false;
 function onPos(p) {
+  if (!S.booted) return; // route not loaded yet
+  GPS.received++;
   const c = p.coords;
-  const f = { lat: c.latitude, lon: c.longitude, accuracy: c.accuracy ?? 999, speed: c.speed, heading: c.heading, timestamp: p.timestamp || Date.now() };
-  S.lastFix = f; S.lastFixAt = Date.now();
+  const now = Date.now();
+  const ts = p.timestamp || now;
+  // Reject cached/old readings (iOS hands out an old position when a watch restarts).
+  if (now - ts > 10000) { GPS.stale++; return; }
+  if (S.lastFix && ts <= S.lastFix.timestamp) { GPS.stale++; return; }
+  const f = { lat: c.latitude, lon: c.longitude, accuracy: c.accuracy ?? 999, speed: c.speed, heading: c.heading, timestamp: ts };
+  GPS.state = 'ok'; GPS.used++;
+  S.lastFix = f; S.lastFixAt = now;
+  recent.push({ lat: f.lat, lon: f.lon, t: now });
+  while (recent.length && now - recent[0].t > 60000) recent.shift();
   renderMe();
-  if (S.following && map?.easeTo) {
-    const h = currentHeading();
-    map.easeTo({ center: [f.lon, f.lat], bearing: S.settings.headingUp && h != null ? h : map.getBearing(), duration: 700, zoom: Math.max(map.getZoom(), 16) });
-  }
+  followCamera(f);
   if (S.shift.status === 'active') {
     const prev = S.track[S.track.length - 1];
     if (f.accuracy <= 50) {
@@ -272,21 +373,44 @@ function onPos(p) {
         const d = C.dist([prev.lon, prev.lat], [f.lon, f.lat]);
         if (d < 200 && f.timestamp - prev.timestamp < 120000) S.shift.distanceM += d;
       }
-      S.track.push(f);
+      S.track.push(f); S.trackBuf.push(f);
     }
     S.shift.points++;
     const res = S.matcher.process(f, S.settings, S.prog);
-    S.matchStatus = res.status;
-    if (res.group) {
-      const last = S.undo[S.undo.length - 1];
-      if (last && !last.manual && last.segId === res.group.segId && res.group.at - last.at < 20000) { last.bins.push(...res.group.bins); last.at = res.group.at; }
-      else S.undo.push(res.group);
+    S.matchStatus = res.status; S.matchAt = now;
+    if (res.groups?.length) {
+      recordUndo(res.groups, false, now);
       queueRoute(); renderButtons();
     }
     saveSoon();
   }
   updateNearest();
-  renderDash(); renderBanners();
+  renderDash(); renderBanners(); renderDiag();
+}
+
+/** One undo step = one continuous pass (possibly across several route pieces) or one manual change. */
+function recordUndo(groups, manual, at) {
+  const last = S.undo[S.undo.length - 1];
+  // one undo step = up to 60 s of continuous tracking (so Undo never wipes a long stretch)
+  if (!manual && last && last.batch && !last.manual && at - last.at < 20000 && at - (last.start ?? last.at) < 60000) {
+    for (const g of groups) {
+      const same = last.batch.find((x) => x.segId === g.segId);
+      if (same) same.bins.push(...g.bins); else last.batch.push(g);
+    }
+    last.at = at;
+  } else S.undo.push({ batch: groups, manual, at, start: at });
+  if (S.undo.length > 400) S.undo.splice(0, S.undo.length - 400);
+}
+
+function followCamera(f) {
+  if (!S.following || !map?.easeTo || userTouching || document.visibilityState !== 'visible') return;
+  const h = S.settings.headingUp ? currentHeading() : 0;
+  const bearing = h == null ? map.getBearing() : h;
+  // skip tiny moves to save battery and keep the map steady
+  if (lastCam && !(!userZoomed && map.getZoom() < 15.5) && C.dist(lastCam.c, [f.lon, f.lat]) < 1.5 && Math.abs(((bearing - lastCam.b + 540) % 360) - 180) < 8) return;
+  const zoomIn = !userZoomed && map.getZoom() < 15.5; // bring the map in close unless you zoomed out yourself
+  lastCam = { c: [f.lon, f.lat], b: bearing };
+  map.easeTo({ center: [f.lon, f.lat], bearing, duration: zoomIn ? 800 : 900, easing: (t) => t, ...(zoomIn ? { zoom: 16.5 } : {}) });
 }
 
 let nearestAt = 0;
@@ -320,34 +444,68 @@ async function keepAwake(on) {
   } catch {}
 }
 
+let hiddenAt = 0;
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') {
+    restartGPS('page visible again');
     if (S.shift.status === 'active') {
       keepAwake(true);
-      if (S.lastFixAt && Date.now() - S.lastFixAt > 60000) notify('Tracking stopped while the screen was off. Sections you cleared during that time are still red; correct them by tapping them. Set Settings → Display & Brightness → Auto-Lock → Never during shifts.');
+      const away = hiddenAt ? Date.now() - hiddenAt : 0;
+      if (away > 20000) notify(`Tracking was off for ${Math.round(away / 1000)} s while the screen was locked or another app was open (iPhone stops GPS for websites then). Anything you cleared during that time may still be red: tap it to correct. Tip: Auto-Lock → Never.`);
     }
-  } else saveNow();
+  } else { hiddenAt = Date.now(); saveNow(); }
 });
 addEventListener('pagehide', saveNow);
+addEventListener('pageshow', (e) => { if (e.persisted) restartGPS('page restored'); });
+addEventListener('online', () => { S.online = true; renderBanners(); });
+addEventListener('offline', () => { S.online = false; renderBanners(); });
+
+// ---------------------------------------------------------------- GPS status indicator
+const MATCH_TXT = {
+  matched: 'On route ✓', 'no-direction': 'On route, waiting for movement', 'off-route': 'Off route', ambiguous: 'Two lines close: keep moving',
+  'ignored-accuracy': 'GPS too inaccurate, skipped', 'ignored-jump': 'GPS jump ignored', 'ignored-duplicate': 'Duplicate reading',
+};
+function trackingText() {
+  if (S.shift.status === 'idle') return 'Not tracking (no shift)';
+  if (S.shift.status === 'paused') return 'Tracking paused';
+  if (gpsQuality() === 'lost' || gpsQuality() === 'denied') return 'NOT TRACKING';
+  return MATCH_TXT[S.matchStatus] ?? 'Tracking';
+}
+function renderDiag() {
+  const el = $('diag');
+  if (!el) return;
+  const q = gpsQuality();
+  const age = gpsAge();
+  const ageTxt = age === Infinity ? 'no fix yet' : age < 1500 ? 'now' : Math.round(age / 1000) + ' s ago';
+  const label = { good: 'GPS good', weak: 'GPS weak', lost: 'GPS lost', denied: 'GPS blocked' }[q];
+  el.className = 'diag ' + q;
+  const acc = S.lastFix ? '±' + Math.round(S.lastFix.accuracy) + ' m' : '';
+  $('dTxt').textContent = [label, acc, ageTxt, trackingText()].filter(Boolean).join(' · ');
+  if (sheetName === 'diag') drawSheet();
+}
+$('diag').addEventListener('click', (e) => { e.stopPropagation(); openSheet('diag'); });
 
 // ---------------------------------------------------------------- shift controls
 function startShift() {
-  enableCompass();
-  S.matcher.reset(); S.track = [];
+  enableCompass(); unlockAudio();
+  S.matcher.reset(); S.track = []; S.trackBuf = []; S.trackChunk = 0;
   S.shift = { ...newShift(), status: 'active', startedAt: Date.now(), resumedAt: Date.now(), completedAtStartM: totals().doneM };
   keepAwake(true); saveNow(); renderButtons(); renderDash();
   notify('Shift started. Keep SnowTrack open with the screen on: iPhone stops GPS for websites when the screen locks.');
+  renderDash(); renderDiag(); renderBanners();
 }
 function pauseShift() {
   S.shift.status = 'paused';
   S.shift.activeMs += S.shift.resumedAt ? Date.now() - S.shift.resumedAt : 0;
   S.shift.resumedAt = null;
   keepAwake(false); saveNow(); renderButtons(); renderDash(); renderExtras();
+  renderDash(); renderDiag(); renderBanners();
 }
 function resumeShift() {
-  enableCompass(); S.matcher.reset();
+  enableCompass(); unlockAudio(); S.matcher.reset();
   S.shift.status = 'active'; S.shift.resumedAt = Date.now();
   keepAwake(true); saveNow(); renderButtons();
+  renderDash(); renderDiag(); renderBanners();
 }
 function finishShift() {
   if (!confirm('Finish shift?\n\nYour completed routes and GPS track are saved to History.')) return;
@@ -355,7 +513,7 @@ function finishShift() {
   const rec = { id: s.id, stormId: S.storm.id, startedAt: s.startedAt ?? end, endedAt: end, activeMs: s.activeMs + (s.resumedAt ? end - s.resumedAt : 0), completedM: Math.max(0, t.doneM - s.completedAtStartM), routeCompletedM: t.doneM, totalM: t.totalM, distanceM: s.distanceM, trackFile: 'track-' + s.id };
   idb.set(rec.trackFile, S.track);
   S.shifts.unshift(rec); idb.set('shifts', S.shifts);
-  S.track = []; S.shift = newShift();
+  S.track = []; S.trackBuf = []; S.trackChunk = 0; S.shift = newShift();
   keepAwake(false); saveNow(); renderButtons(); renderDash(); renderExtras();
   notify(`Shift saved: ${km(rec.completedM)} km completed in ${dur(rec.activeMs)}.`);
 }
@@ -378,7 +536,8 @@ function resetRoute() {
 function undoLast() {
   const g = S.undo.pop();
   if (!g) return;
-  C.revertGroup(S.prog, g); S.matcher.reset();
+  for (const grp of g.batch ?? [g]) C.revertGroup(S.prog, grp);
+  S.matcher.reset();
   saveNow(); renderRoute(); renderButtons(); updateNearest(true);
 }
 
@@ -399,9 +558,10 @@ async function downloadStreetData(silent) {
   if (!net) { S.netStatus = 'failed'; renderBanners(); if (!silent) notify('Could not download street data. Check your connection and try again.'); return; }
   S.network = net; idb.set('network', net);
   const old = S.route, oldP = S.prog;
-  const manual = old.segments.filter((s) => s.kind === 'drawn' || s.confidence === 'manual');
+  const manual = old.segments.filter((s) => s.kind === 'drawn' || s.confidence === 'manual' || (s.side && s.side !== 'unknown'));
+  const keepBases = new Set(manual.map((s) => s.baseId).filter(Boolean));
   const fresh = C.resolveRoute(GUIDES, net);
-  fresh.segments = fresh.segments.filter((s) => !S.removed.includes(s.edgeId ?? s.id));
+  fresh.segments = fresh.segments.filter((s) => !S.removed.includes(s.edgeId ?? s.id) && !keepBases.has(s.id));
   for (const m of manual) if (!fresh.segments.some((s) => s.id === m.id)) fresh.segments.push(m);
   S.prog = C.remapProgress(old, oldP, fresh);
   setRoute(fresh);
@@ -424,6 +584,42 @@ function removeSeg(id) {
   S.removed.push(seg.edgeId ?? seg.id); idb.set('removed', S.removed);
   commitRoute({ ...S.route, segments: S.route.segments.filter((s) => s.id !== id) });
 }
+const streetName = (n) => n.replace(/ – (north|south|east|west) side$/, '').replace(' (part)', '');
+/** Track one side, both sides (independently), or the centre line, for a section or the whole street. */
+function setSide(segId, side, wholeStreet) {
+  const seg = S.route.segments.find((x) => x.id === segId);
+  if (!seg) return segId;
+  const bidOf = (x) => x.baseId ?? x.id;
+  const targets = new Set(S.route.segments.filter((x) => (wholeStreet ? streetName(x.name) === streetName(seg.name) : bidOf(x) === bidOf(seg))).map(bidOf));
+  const out = [], seen = new Set();
+  let firstNew = segId;
+  for (const x of S.route.segments) {
+    const bid = bidOf(x);
+    if (!targets.has(bid)) { out.push(x); continue; }
+    if (seen.has(bid)) continue;
+    seen.add(bid);
+    const olds = S.route.segments.filter((o) => bidOf(o) === bid);
+    const fresh = C.sideSegments(x, side, S.network);
+    for (const f of fresh) {
+      // carry progress over: same line if it already existed, otherwise any old line of this section (OR-ed)
+      const srcs = olds.some((o) => o.id === f.id) ? olds.filter((o) => o.id === f.id) : olds;
+      const nb = new Uint8Array(C.binsFor(f.lengthM));
+      for (const src of srcs) {
+        const sb = S.prog.get(src.id);
+        if (!sb) continue;
+        for (let i = 0; i < nb.length; i++) nb[i] |= sb[Math.min(sb.length - 1, Math.floor((i * sb.length) / nb.length))];
+      }
+      S.prog.set(f.id, nb);
+      if (bid === bidOf(seg) && firstNew === segId) firstNew = f.id;
+    }
+    out.push(...fresh);
+  }
+  const ids = new Set(out.map((x) => x.id));
+  S.undo = S.undo.filter((u) => (u.batch ?? [u]).every((g) => ids.has(g.segId)));
+  commitRoute({ ...S.route, segments: out });
+  updateNearest(true);
+  return firstNew;
+}
 function updateSeg(id, patch) { commitRoute({ ...S.route, segments: S.route.segments.map((s) => (s.id === id ? { ...s, ...patch } : s)) }); }
 function addEdge(edge) {
   S.removed = S.removed.filter((x) => x !== edge.id); idb.set('removed', S.removed);
@@ -435,7 +631,7 @@ function markSeg(id, value, at) {
   let g;
   if (at) { const s = S.matcher.locateOn(id, at) ?? 0; g = C.manualMark(S.prog, seg, value, s - 25, s + 25); }
   else g = C.manualMark(S.prog, seg, value);
-  if (g) S.undo.push(g);
+  if (g) recordUndo([g], true, Date.now());
   saveNow(); renderRoute(); renderButtons(); updateNearest(true);
 }
 
@@ -464,7 +660,8 @@ function fitSegs(segs) {
 // ---------------------------------------------------------------- sheets
 let sheetName = null, sheetArg = null;
 function openSheet(name, arg) { sheetName = name; sheetArg = arg; document.body.classList.add('open'); drawSheet(); }
-function closeSheet() { sheetName = null; document.body.classList.remove('open'); }
+function closeSheet() { sheetName = null; lastSheetHtml = ''; document.body.classList.remove('open'); }
+let lastSheetHtml = '';
 $('scrim').onclick = closeSheet;
 const head = (t) => `<div class="grab"></div><div class="sh"><h2>${esc(t)}</h2><button class="x" data-a="close" aria-label="Close">✕</button></div>`;
 const li = (label, val, act, extra = '') => `<div class="li ${extra}" data-a="${act}" role="button" tabindex="0"><b>${esc(label)}</b>${val ? `<span>${esc(val)}</span>` : ''}<span>›</span></div>`;
@@ -483,7 +680,7 @@ function drawSheet() {
   let h = '';
   if (sheetName === 'menu') {
     h = head('SnowTrack Ottawa') +
-      li('Check flagged sections', flagged.length ? `${flagged.length} to check` : 'all done', 'review') +
+      li('Check flagged sections', flagged.length ? `${new Set(flagged.map((x) => streetName(x.name))).size} streets, ${km(flagged.reduce((a, x) => a + x.lengthM, 0))} km` : 'all done', 'review') +
       li('Find a street', '', 'search') +
       li('Edit route', 'add, remove, draw', 'edit') +
       li('Work history', `${S.shifts.length} shifts`, 'history') +
@@ -498,9 +695,11 @@ function drawSheet() {
   } else if (sheetName === 'seg') {
     const st = segStatus(sheetArg.id);
     if (!st) return closeSheet();
-    const { seg, frac, doneM } = st;
+    let { seg, frac, doneM } = st;
     const col = frac >= 0.999 ? 'var(--green)' : frac > 0 ? 'var(--orange)' : 'var(--red)';
     const sides = ['unknown', 'north', 'south', 'east', 'west', 'both'];
+    const paired = seg.baseId && S.route.segments.some((x) => x !== seg && x.baseId === seg.baseId);
+    if (paired) seg = { ...seg, side: 'both' };
     h = head(seg.name) +
       `<div style="font-size:24px;font-weight:900;color:${col}">${frac >= 0.999 ? 'Completed' : frac > 0 ? Math.round(frac * 100) + '% done' : 'Not done'}</div>
        <p class="p">${km(doneM)} of ${km(seg.lengthM)} km · ${seg.kind === 'osm' ? 'snapped to OpenStreetMap' : seg.kind === 'drawn' ? 'drawn by you' : 'traced from paper map'}</p>` +
@@ -511,7 +710,9 @@ function drawSheet() {
        <div class="row"><button class="sm go f1" data-a="all1">All done</button><button class="sm stop f1" data-a="all0">All not done</button></div>
        <div class="row"><button class="sm f1" data-a="near1">Done near tap</button><button class="sm f1" data-a="near0">Undone near tap</button></div>
        <p class="p" style="font-size:13px">"Near tap" changes 25 m either side of where you tapped.</p>
-       <h3>Sidewalk side</h3><div class="chips">${sides.map((s) => `<button class="${seg.side === s ? 'on' : ''}" data-a="side" data-v="${s}">${s === 'unknown' ? 'Not set' : s}</button>`).join('')}</div>` +
+       <h3>Sidewalk side to track</h3>
+       <p class="p" style="font-size:13px">"Both" tracks each sidewalk separately (its own red/green line). "Centre" uses one line for the street. Applies to all of ${esc(streetName(seg.name))}.</p>
+       <div class="chips">${sides.map((s) => `<button class="${seg.side === s ? 'on' : ''}" data-a="side" data-v="${s}">${s === 'unknown' ? 'Centre' : s === 'both' ? 'Both sides' : s}</button>`).join('')}</div>` +
       (S.editMode ? `<div class="row" style="margin-top:18px"><button class="stop f1" data-a="removeseg">Remove from my route</button></div>` : '');
   } else if (sheetName === 'search') {
     const q = (sheetArg?.q ?? '').toLowerCase().trim();
@@ -540,6 +741,25 @@ function drawSheet() {
       (S.shifts.length ? S.shifts.map((s) => li(`${fmt(s.startedAt)} → ${new Date(s.endedAt).toLocaleTimeString('en-CA', { hour: 'numeric', minute: '2-digit' })}`, `${km(s.completedM)} km · ${dur(s.activeMs)}`, 'trackgpx').replace('data-a="trackgpx"', `data-a="trackgpx" data-f="${esc(s.trackFile)}"`)).join('') + '<p class="p" style="font-size:13px">Tap a shift to export its GPS track (GPX).</p>' : '<p class="p">No finished shifts yet.</p>') +
       '<h3>Past snowfalls</h3>' +
       (S.storms.length ? S.storms.map((s) => `<div class="li"><b>${esc(s.label)}</b><span>${km(s.completedM)}/${km(s.totalM)} km</span></div>`).join('') : '<p class="p">None yet. Use "New snowfall" in the menu after a storm.</p>');
+  } else if (sheetName === 'diag') {
+    const f = S.lastFix, age = gpsAge();
+    const row = (k, v) => `<span>${esc(k)}</span><b>${esc(v)}</b>`;
+    h = head('GPS status') + `<div class="kv">` +
+      row('GPS', { good: 'Connected', weak: 'Weak', lost: 'Disconnected', denied: 'Blocked by permission' }[gpsQuality()]) +
+      row('Accuracy', f ? '±' + Math.round(f.accuracy) + ' m' : '–') +
+      row('Last update', age === Infinity ? 'none yet' : (age / 1000).toFixed(1) + ' s ago') +
+      row('Route tracking', trackingText()) +
+      row('Speed', f?.speed != null && f.speed >= 0 ? (f.speed * 3.6).toFixed(1) + ' km/h' : '–') +
+      row('Readings received / used', `${GPS.received} / ${GPS.used}`) +
+      row('Old readings rejected', String(GPS.stale)) +
+      row('GPS jumps ignored', String(S.matcher.stats.jumps)) +
+      row('GPS restarts', `${GPS.restarts}${GPS.lastReason ? ' (last: ' + GPS.lastReason + ')' : ''}`) +
+      row('GPS errors', `${GPS.errors}${GPS.lastErr ? ' (' + GPS.lastErr + ')' : ''}`) +
+      row('Screen kept on', S.wake ? 'yes' : S.shift.status === 'active' ? 'no (set Auto-Lock → Never)' : '–') +
+      row('Internet', S.online ? 'online' : 'offline (tracking still works)') +
+      row('Progress saved', lastSavedAt ? Math.round((Date.now() - lastSavedAt) / 1000) + ' s ago' : 'on next change') +
+      `</div><div class="row"><button class="pri f1" data-a="regps">Restart GPS</button></div>
+      <p class="p">Restarting GPS keeps all your progress and your shift. iPhone only sends GPS to websites while SnowTrack is open on screen.</p>`;
   } else if (sheetName === 'export') {
     h = head('Export') + li('PDF report', 'map + street table', 'pdf') + li('GPX', 'completed sections + GPS track', 'gpx') + li('GeoJSON', 'whole route with status', 'geojson') +
       '<p class="p">On iPhone, PDF opens the print view: pinch out on the preview (or tap Share) and choose Save to Files.</p>';
@@ -558,7 +778,7 @@ function drawSheet() {
       tog('keepAwake', 'Keep screen on during shift', 'Needed: iPhone stops GPS for websites when the screen locks.') +
       '<h3>Privacy</h3><p class="p">Your progress and GPS history are stored only in this browser on this phone. They leave the phone only when you export a file. The page goes online only for map tiles and OpenStreetMap street data.</p>';
   }
-  el.innerHTML = h;
+  if (h !== lastSheetHtml) { el.innerHTML = h; lastSheetHtml = h; }
   const q = $('q');
   if (q) { q.oninput = () => { sheetArg = { q: q.value }; const pos = q.selectionStart; drawSheet(); const q2 = $('q'); q2.focus(); q2.setSelectionRange(pos, pos); }; }
 }
@@ -570,6 +790,7 @@ $('sheet').addEventListener('click', (e) => {
   const segId = sheetArg?.id;
   const acts = {
     close: closeSheet,
+    regps: () => { restartGPS('button'); notify('GPS restarted. Your progress is unchanged.'); },
     review: () => openSheet('review'), search: () => openSheet('search'), history: () => openSheet('history'),
     export: () => openSheet('export'), settings: () => openSheet('settings'),
     edit: () => { closeSheet(); S.editMode = true; renderEdit(); renderExtras(); },
@@ -580,7 +801,15 @@ $('sheet').addEventListener('click', (e) => {
     removeseg: () => { if (confirm('Remove this section from your route?')) { removeSeg(segId); closeSheet(); } },
     all1: () => { markSeg(segId, 1); drawSheet(); }, all0: () => { markSeg(segId, 0); drawSheet(); },
     near1: () => { markSeg(segId, 1, sheetArg.at); drawSheet(); }, near0: () => { markSeg(segId, 0, sheetArg.at); drawSheet(); },
-    side: () => { updateSeg(segId, { side: d.v }); drawSheet(); },
+    side: () => {
+      const cur = S.route.segments.find((x) => x.id === segId);
+      const isBoth = cur && S.route.segments.some((x) => x !== cur && x.baseId && x.baseId === cur.baseId);
+      const want = d.v;
+      if ((want === 'both' && isBoth) || (want === cur?.side && !isBoth)) return;
+      sheetArg.id = setSide(segId, want, true);
+      notify(want === 'both' ? `${streetName(cur.name)}: both sidewalks are now tracked separately.` : want === 'unknown' ? `${streetName(cur.name)}: tracked as one centre line.` : `${streetName(cur.name)}: tracking the ${want} sidewalk.`);
+      drawSheet();
+    },
     pick: () => { const segs = S.route.segments.filter((s) => s.name.replace(' (part)', '') === d.n); closeSheet(); highlight(segs.map((s) => s.id)); fitSegs(segs); },
     pickother: () => { const segs = S.network.edges.filter((x) => x.name === d.n); closeSheet(); highlight(segs.map((s) => s.id)); fitSegs(segs); },
     show: () => { const s = S.route.segments.find((x) => x.id === d.id); closeSheet(); highlight([s.id]); fitSegs([s]); setTimeout(() => openSegment(s.id, s.coords[Math.floor(s.coords.length / 2)]), 1000); },
@@ -730,8 +959,19 @@ $('bRemain').onclick = () => { S.showDone = !S.showDone; renderRoute(); renderBu
 $('bMenu').onclick = () => openSheet('menu');
 $('bSearch').onclick = () => openSheet('search', { q: '' });
 $('bSat').onclick = () => { const old = styleFor(); S.settings.mapType = S.settings.mapType === 'satellite' ? 'standard' : 'satellite'; saveSettings(); applyStyle(old); };
-$('bHead').onclick = () => { S.settings.headingUp = !S.settings.headingUp; saveSettings(); if (!S.settings.headingUp) map.easeTo({ bearing: 0 }); else enableCompass(); S.following = true; renderButtons(); };
-$('bCentre').onclick = () => { S.following = true; renderButtons(); if (S.lastFix) map.easeTo({ center: [S.lastFix.lon, S.lastFix.lat], zoom: 17, duration: 500 }); };
+$('bHead').onclick = () => { S.settings.headingUp = !S.settings.headingUp; saveSettings(); lastCam = null; if (!S.settings.headingUp) map.easeTo({ bearing: 0 }); else enableCompass(); S.following = true; applyRotateMode(); renderButtons(); if (S.lastFix) followCamera(S.lastFix); };
+$('bCentre').onclick = () => {
+  S.following = true; lastCam = null; userZoomed = false; renderButtons();
+  if (gpsAge() > 10000) restartGPS('centre button');
+  if (S.lastFix) map.easeTo({ center: [S.lastFix.lon, S.lastFix.lat], zoom: Math.max(map.getZoom(), 16.5), bearing: S.settings.headingUp ? currentHeading() ?? map.getBearing() : 0, duration: 500 });
+  else notify('Waiting for your location…');
+};
+function applyRotateMode() {
+  if (!map?.touchZoomRotate) return;
+  // Heading-up turns the map for you, so finger-rotation is off; north-up allows it.
+  if (S.settings.headingUp) { map.touchZoomRotate.disableRotation(); map.dragRotate.disable(); }
+  else { map.touchZoomRotate.enableRotation(); map.dragRotate.enable(); }
+}
 $('dash').onclick = () => $('dash').classList.toggle('small');
 matchMedia('(prefers-color-scheme: dark)').addEventListener?.('change', () => { if (S.settings.theme === 'system') { map.setStyle(styleFor(), { diff: false }); renderButtons(); } });
 
@@ -746,20 +986,30 @@ async function boot() {
   const r = route ?? (net ? C.resolveRoute(GUIDES, net) : C.guideOnlyRoute(GUIDES));
   setRoute(r);
   S.prog = C.deserializeProgress(r, prog && prog.routeBuiltAt === r.builtAt ? prog.bins : null);
-  S.undo = undo ?? []; S.track = track ?? [];
+  S.undo = (undo ?? []).filter((u) => u && (u.batch || u.segId));
   S.shift = shift ?? newShift();
-  if (S.shift.status === 'active') S.shift.resumedAt = Date.now(); // time while the page was closed is not counted
+  if (S.shift.status !== 'idle') {
+    const t = await loadTrack(S.shift.id);
+    S.track = t.pts.length ? t.pts : track ?? []; S.trackChunk = t.n;
+  }
+  if (S.shift.status === 'active') { // the page was closed or reloaded mid-shift: carry on
+    S.shift.resumedAt = Date.now(); // time while the page was closed is not counted
+    setTimeout(() => notify('SnowTrack reopened: your shift and progress were restored and tracking continues.'), 500);
+  }
   S.storm = storm ?? newStorm(); idb.set('storm', S.storm);
   S.shifts = shifts ?? []; S.storms = storms ?? [];
   renderButtons(); renderDash();
+  S.booted = true;
   try { initMap(); }
   catch (e) { notify('The map could not start on this device (it needs WebGL graphics). Turn off Low Power Mode or try updating iOS. Tracking still works.'); }
   startGPS();
   if (S.shift.status === 'active') keepAwake(true);
   $('boot').remove();
   if (!S.network) downloadStreetData(true);
-  setInterval(() => { if (S.shift.status === 'active') renderDash(); renderBanners(); }, 1000);
+  setInterval(() => { if (document.visibilityState !== 'visible') return; if (S.shift.status === 'active') renderDash(); renderBanners(); }, 1000);
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
   renderBanners();
 }
+// test/diagnostic hook (read-only use in automated tests)
+window.__snowtrack = { S, setSide: (...a) => setSide(...a), totals: () => totals(), onPos: (p) => onPos(p) };
 boot().catch((e) => { $('boot').textContent = 'Could not start: ' + (e?.message ?? e); });
