@@ -176,6 +176,7 @@ function currentHeading() {
   return S.compass;
 }
 function renderMe() {
+  if (!map?.loaded?.() && !map?.getSource?.('me')) return;
   if (!map?.getSource('me') || !S.lastFix) return;
   const f = S.lastFix;
   const mPerPx22 = (156543.03392 * Math.cos((f.lat * Math.PI) / 180)) / 2 ** 22;
@@ -258,7 +259,7 @@ function onPos(p) {
   const f = { lat: c.latitude, lon: c.longitude, accuracy: c.accuracy ?? 999, speed: c.speed, heading: c.heading, timestamp: p.timestamp || Date.now() };
   S.lastFix = f; S.lastFixAt = Date.now();
   renderMe();
-  if (S.following) {
+  if (S.following && map?.easeTo) {
     const h = currentHeading();
     map.easeTo({ center: [f.lon, f.lat], bearing: S.settings.headingUp && h != null ? h : map.getBearing(), duration: 700, zoom: Math.max(map.getZoom(), 16) });
   }
@@ -749,7 +750,8 @@ async function boot() {
   S.storm = storm ?? newStorm(); idb.set('storm', S.storm);
   S.shifts = shifts ?? []; S.storms = storms ?? [];
   renderButtons(); renderDash();
-  initMap();
+  try { initMap(); }
+  catch (e) { notify('The map could not start on this device (it needs WebGL graphics). Turn off Low Power Mode or try updating iOS. Tracking still works.'); }
   startGPS();
   if (S.shift.status === 'active') keepAwake(true);
   $('boot').remove();
