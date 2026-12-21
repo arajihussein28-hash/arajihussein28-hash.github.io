@@ -136,14 +136,18 @@ var OVERPASS_ENDPOINTS = [
   "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
   "https://overpass.kumi.systems/api/interpreter"
 ];
-function buildQuery(trunk) {
-  const b = NEIGHBOURHOOD_BBOX;
-  const pts = [];
-  for (let i = 0; i < trunk.length; i += Math.max(1, Math.floor(trunk.length / 60)))
-    pts.push(`${trunk[i][1].toFixed(5)},${trunk[i][0].toFixed(5)}`);
-  const last = trunk[trunk.length - 1];
-  pts.push(`${last[1].toFixed(5)},${last[0].toFixed(5)}`);
-  return `[out:json][timeout:120];(way["highway"~"^(${HIGHWAYS})$"](${b.s},${b.w},${b.n},${b.e});way["highway"~"^(${HIGHWAYS})$"](around:60,${pts.join(",")}););out body geom qt;`;
+function buildQuery(trunk, bbox = NEIGHBOURHOOD_BBOX) {
+  const b = bbox;
+  let around = "";
+  if (trunk.length) {
+    const pts = [];
+    for (let i = 0; i < trunk.length; i += Math.max(1, Math.floor(trunk.length / 60)))
+      pts.push(`${trunk[i][1].toFixed(5)},${trunk[i][0].toFixed(5)}`);
+    const last = trunk[trunk.length - 1];
+    pts.push(`${last[1].toFixed(5)},${last[0].toFixed(5)}`);
+    around = `way["highway"~"^(${HIGHWAYS})$"](around:60,${pts.join(",")});`;
+  }
+  return `[out:json][timeout:120];(way["highway"~"^(${HIGHWAYS})$"](${b.s},${b.w},${b.n},${b.e});${around});out body geom qt;`;
 }
 function parseNetwork(json, source) {
   const ways = json.elements.filter(

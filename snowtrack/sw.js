@@ -1,14 +1,15 @@
 // Offline support: the app itself and OpenFreeMap map data are cached on the phone.
-const APP = 'snowtrack-app-v2';
+const APP = 'snowtrack-app-v3';
+const MINE = 'snowtrack-app-'; // only clean up this beat's old caches; other beats share the site
 const TILES = 'snowtrack-tiles-v1';
-const SHELL = ['./', 'index.html', 'app.js', 'core.js', 'guides.js', 'manifest.webmanifest', 'icon-180.png', 'icon-192.png', 'icon-512.png', 'maplibre-gl.js', 'maplibre-gl.css'];
+const SHELL = ['./', 'index.html', 'app.js', 'core.js', 'guides.js', 'beat.js', 'manifest.webmanifest', 'icon-180.png', 'icon-192.png', 'icon-512.png', 'maplibre-gl.js', 'maplibre-gl.css'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(APP).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
 });
 self.addEventListener('activate', (e) => {
   e.waitUntil(
-    caches.keys().then((keys) => Promise.all(keys.filter((k) => ![APP, TILES].includes(k)).map((k) => caches.delete(k)))).then(() => self.clients.claim()),
+    caches.keys().then((keys) => Promise.all(keys.filter((k) => k.startsWith(MINE) && k !== APP).map((k) => caches.delete(k)))).then(() => self.clients.claim()),
   );
 });
 self.addEventListener('fetch', (e) => {

@@ -2,6 +2,7 @@
 // (bundled from the same tested TypeScript as the native app).
 import * as C from './core.js';
 import GUIDES from './guides.js';
+import BEAT from './beat.js';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
@@ -12,15 +13,15 @@ const dur = (ms) => {
   return h ? `${h}h ${String(m % 60).padStart(2, '0')}m` : `${m}m`;
 };
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
-const PAPER_KM = 19.35;
-const TRUNK = GUIDES.filter((g) => g.coords.some((c) => c[1] > 45.2905)).flatMap((g) => g.coords);
+const PAPER_KM = BEAT.paperKm;
+const TRUNK = BEAT.trunkMinLat == null ? [] : GUIDES.filter((g) => g.coords.some((c) => c[1] > BEAT.trunkMinLat)).flatMap((g) => g.coords);
 
 // ---------------------------------------------------------------- storage (IndexedDB, on this phone only)
 const idb = (() => {
   let p;
   const open = () =>
     (p ??= new Promise((res, rej) => {
-      const r = indexedDB.open('snowtrack', 1);
+      const r = indexedDB.open(BEAT.dbName, 1);
       r.onupgradeneeded = () => r.result.createObjectStore('kv');
       r.onsuccess = () => res(r.result);
       r.onerror = () => rej(r.error);
@@ -544,7 +545,7 @@ function undoLast() {
 // ---------------------------------------------------------------- street data (OpenStreetMap)
 async function downloadStreetData(silent) {
   S.netStatus = 'loading'; renderBanners();
-  const body = 'data=' + encodeURIComponent(C.buildQuery(TRUNK));
+  const body = 'data=' + encodeURIComponent(C.buildQuery(TRUNK, BEAT.bbox ?? undefined));
   let net = null;
   for (const url of C.OVERPASS_ENDPOINTS) {
     try {
@@ -679,7 +680,7 @@ function drawSheet() {
   const t = totals();
   let h = '';
   if (sheetName === 'menu') {
-    h = head('SnowTrack Ottawa') +
+    h = head('SnowTrack · ' + BEAT.code) +
       li('Check flagged sections', flagged.length ? `${new Set(flagged.map((x) => streetName(x.name))).size} streets, ${km(flagged.reduce((a, x) => a + x.lengthM, 0))} km` : 'all done', 'review') +
       li('Find a street', '', 'search') +
       li('Edit route', 'add, remove, draw', 'edit') +
@@ -690,7 +691,7 @@ function drawSheet() {
       li('Download offline map', 'whole beat', 'offline') +
       li(S.network ? 'Refresh street data' : 'Download street data', S.netStatus === 'loading' ? 'working…' : S.network ? new Date(S.network.fetchedAt).toLocaleDateString('en-CA') : 'not yet', 'net') +
       li('Settings', 'GPS tolerance, theme', 'settings') +
-      `<p class="p">Beat RV SW 06 · ${km(t.totalM)} km assigned (paper map says ${PAPER_KM} km) · ${S.route.segments.length} sections · ${S.route.networkSource === 'photo-trace' ? 'traced from photo' : 'snapped to OpenStreetMap'}</p>` +
+      `<p class="p">Beat ${esc(BEAT.code)} · ${km(t.totalM)} km assigned (paper map says ${PAPER_KM} km) · ${S.route.segments.length} sections · ${S.route.networkSource === 'photo-trace' ? 'traced from photo' : 'snapped to OpenStreetMap'}</p>` +
       `<p class="p">Tip: add this page to your Home Screen (Share → Add to Home Screen) so it opens full-screen like an app.</p>`;
   } else if (sheetName === 'seg') {
     const st = segStatus(sheetArg.id);
@@ -871,14 +872,14 @@ async function deliver(name, text, type) {
 function exportGeoJSON() {
   const { done, todo } = C.splitByStatus(S.route, S.prog);
   const f = (x, status) => ({ type: 'Feature', properties: { segId: x.seg.id, name: x.seg.name, status, confidence: x.seg.confidence, side: x.seg.side, reason: x.seg.reason ?? null }, geometry: { type: 'LineString', coordinates: x.coords } });
-  deliver(`snowtrack-${stamp()}.geojson`, JSON.stringify({ type: 'FeatureCollection', features: [...done.map((d) => f(d, 'completed')), ...todo.map((d) => f(d, 'remaining'))] }), 'application/geo+json');
+  deliver(`snowtrack-${BEAT.slug}-${stamp()}.geojson`, JSON.stringify({ type: 'FeatureCollection', features: [...done.map((d) => f(d, 'completed')), ...todo.map((d) => f(d, 'remaining'))] }), 'application/geo+json');
 }
 function exportGPX(route, prog, track) {
   const { done } = C.splitByStatus(route, prog);
   const trk = (n, pts) => `<trk><name>${esc(n)}</name><trkseg>${pts.map((c) => `<trkpt lat="${c[1].toFixed(7)}" lon="${c[0].toFixed(7)}"/>`).join('')}</trkseg></trk>`;
   let body = done.map((d) => trk('Completed: ' + d.seg.name, d.coords)).join('\n');
   if (track?.length > 1) body += `\n<trk><name>GPS track</name><trkseg>${track.map((f) => `<trkpt lat="${f.lat.toFixed(7)}" lon="${f.lon.toFixed(7)}"><time>${new Date(f.timestamp).toISOString()}</time></trkpt>`).join('')}</trkseg></trk>`;
-  deliver(`snowtrack-${stamp()}.gpx`, `<?xml version="1.0" encoding="UTF-8"?>\n<gpx version="1.1" creator="SnowTrack Ottawa" xmlns="http://www.topografix.com/GPX/1/1">\n<metadata><name>SnowTrack Ottawa – RV SW 06</name><time>${new Date().toISOString()}</time></metadata>\n${body}\n</gpx>`, 'application/gpx+xml');
+  deliver(`snowtrack-${BEAT.slug}-${stamp()}.gpx`, `<?xml version="1.0" encoding="UTF-8"?>\n<gpx version="1.1" creator="SnowTrack Ottawa" xmlns="http://www.topografix.com/GPX/1/1">\n<metadata><name>SnowTrack Ottawa – ${esc(BEAT.code)}</name><time>${new Date().toISOString()}</time></metadata>\n${body}\n</gpx>`, 'application/gpx+xml');
 }
 async function exportPDF() {
   busy('Preparing report…');
@@ -896,7 +897,7 @@ async function exportPDF() {
   let p = $('print');
   if (!p) { p = document.createElement('div'); p.id = 'print'; document.body.appendChild(p); }
   p.innerHTML = `<style>@media screen{#print{display:none}}@media print{body>*:not(#print){display:none!important}html,body{overflow:visible;height:auto;background:#fff;color:#111}#print{display:block;padding:10px;font:12px -apple-system,Arial}#print table{width:100%;border-collapse:collapse}#print td,#print th{border-bottom:1px solid #ddd;padding:4px;text-align:left}#print img{width:100%;border:1px solid #ccc}}</style>
-    <h1 style="font-size:20px;margin:0">SnowTrack Ottawa — Rideau Valley Beat RV SW 06</h1>
+    <h1 style="font-size:20px;margin:0">SnowTrack Ottawa — Rideau Valley Beat ${esc(BEAT.code)}</h1>
     <p>${esc(S.storm.label)} · ${new Date().toLocaleString('en-CA')}</p>
     <p><b>Assigned ${km(t.totalM)} km · Completed ${km(t.doneM)} km · Remaining ${km(t.remainingM)} km · ${Math.round((t.doneM / Math.max(1, t.totalM)) * 100)}%</b></p>
     ${img ? `<img src="${img}">` : ''}
